@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import BinaryIO, Iterator
 
 SCHEMA_VERSION = "1.0"
 EXPECTED_TOP_KEYS = {
@@ -23,7 +24,10 @@ EXPECTED_TOP_KEYS = {
     "user_authored_only",
 }
 HEADER_MARKER = "\x1ePROOFCARD\x1f"
-HEADER_FORMAT = "%x1ePROOFCARD%x1f%ad%x1f%aE"
+# Leading/trailing NUL (%x00) isolates each commit header from -z numstat records.
+# %ad with --date=short uses the author's commit calendar date (YYYY-MM-DD) in its
+# recorded timezone as the single date basis for filtering and all aggregations.
+HEADER_FORMAT = "%x00%x1ePROOFCARD%x1f%ad%x1f%aE%x00"
 
 # Changed lines (added + deleted, non-binary, non-ignored) per commit bucket:
 # small <= 50, medium 51..250, large > 250.
@@ -31,7 +35,6 @@ SMALL_MAX_LINES = 50
 MEDIUM_MAX_LINES = 250
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-BRACE_RENAME_RE = re.compile(r"\{[^{}]*=>\s*([^{}]*)\}")
 LEAK_PATTERNS = (
     ("email-like value", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
     ("URL or SSH reference", re.compile(r"(?i)(?:https?://|ssh://|git@)")),
@@ -100,21 +103,26 @@ def validate_out_path(out_arg: str, repo_root: Path) -> Path:
     return out_resolved
 
 
-def inspect_numstat_path(raw_path: str) -> tuple[bool, str]:
-    """Return (is_ignored, lowercase_ext) for one numstat path, then discard it."""
-    path = raw_path.strip()
-    if path.startswith('"') and path.endswith('"') and len(path) >= 2:
-        path = path[1:-1]
+def iter_nul_records(stream: BinaryIO, chunk_size: int = 65536) -> Iterator[str]:
+    """Yield NUL-delimited UTF-8 records without buffering full history."""
+    buf = b""
     while True:
-        updated = BRACE_RENAME_RE.sub(r"\1", path)
-        if updated == path:
-            break
-        path = updated
-    if " => " in path:
-        path = path.split(" => ")[-1].strip()
-    if path.startswith('"') and path.endswith('"') and len(path) >= 2:
-        path = path[1:-1]
-    parts = [p for p in path.replace("\\", "/").split("/") if p and p != "."]
+        chunk = stream.read(chunk_size)
+        if not chunk:
+            if buf:
+                yield buf.decode("utf-8", errors="replace")
+            return
+        buf += chunk
+        if b"\x00" in buf:
+            parts = buf.split(b"\x00")
+            buf = parts.pop()
+            for part in parts:
+                yield part.decode("utf-8", errors="replace")
+
+
+def inspect_numstat_path(raw_path: str) -> tuple[bool, str]:
+    """Return (is_ignored, lowercase_ext) for one raw path, then discard it."""
+    parts = [p for p in raw_path.replace("\\", "/").split("/") if p and p != "."]
     if not parts:
         return True, ""
     dir_parts = {p.lower() for p in parts[:-1]}
@@ -157,19 +165,16 @@ def extract_metadata(
     since: str | None,
     until: str | None,
 ) -> dict:
+    # Filter by --since/--until in Python against %ad (not Git's committer-date filter)
+    # so filtering, active days, monthly counts, and date_range share one date basis.
     cmd = [
         "git", "-C", str(repo_root), "-c", "core.quotepath=false", "log",
         "--no-merges", "--no-ext-diff", "--no-textconv", "--no-show-signature",
-        "--date=short", "--numstat", f"--pretty=format:{HEADER_FORMAT}",
+        "--date=short", "-z", "--numstat", f"--pretty=format:{HEADER_FORMAT}",
     ]
-    if since:
-        cmd.append(f"--since={since}T00:00:00")
-    if until:
-        cmd.append(f"--until={until}T23:59:59")
     try:
         proc = subprocess.Popen(
             cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, encoding="utf-8", errors="replace",
         )
     except FileNotFoundError:
         fail("git executable was not found on PATH.")
@@ -185,36 +190,54 @@ def extract_metadata(
     active_by_month: dict[str, set[str]] = defaultdict(set)
     lang_lines: dict[str, int] = defaultdict(int)
 
-    for raw_line in proc.stdout:
-        line = raw_line.rstrip("\r\n")
-        if not line:
+    records = iter_nul_records(proc.stdout)
+    for raw_record in records:
+        head = raw_record.lstrip("\r\n")
+        if not head:
             continue
-        if line.startswith(HEADER_MARKER):
+        if head.startswith(HEADER_MARKER):
             if matched:
                 bucket_commit(commit_lines, buckets)
             # parts: ["\x1ePROOFCARD", "%ad", "%aE"]
-            parts = line.split("\x1f")
+            parts = head.split("\x1f")
             commit_date = parts[1].strip() if len(parts) > 1 else ""
             commit_email = parts[2].strip().lower() if len(parts) > 2 else ""
             matched = (not filter_by_author) or (commit_email in author_emails)
             commit_email = ""
             commit_lines = 0
             if matched and DATE_RE.match(commit_date):
-                total_commits += 1
-                active_by_month[commit_date[:7]].add(commit_date)
+                if (since and commit_date < since) or (until and commit_date > until):
+                    matched = False
+                else:
+                    total_commits += 1
+                    active_by_month[commit_date[:7]].add(commit_date)
             else:
                 matched = False
             continue
-        if not matched:
+
+        cols = head.split("\t", 2)
+        if len(cols) != 3:
             continue
-        cols = line.split("\t", 2)
-        if len(cols) != 3 or cols[0] == "-" or cols[1] == "-":
+        is_binary = cols[0] == "-" or cols[1] == "-"
+        if cols[2] == "":
+            # -z rename/copy record: <added>\t<deleted>\t\0<old_path>\0<new_path>\0
+            old_path = next(records, None)
+            new_path = next(records, None)
+            if old_path is None or new_path is None:
+                continue
+            del old_path
+            target_path = new_path
+        else:
+            target_path = cols[2]
+
+        if not matched or is_binary:
             continue
         try:
             changed = int(cols[0]) + int(cols[1])
         except ValueError:
             continue
-        is_ignored, ext = inspect_numstat_path(cols[2])
+        is_ignored, ext = inspect_numstat_path(target_path)
+        target_path = ""
         if is_ignored:
             continue
         commit_lines += changed

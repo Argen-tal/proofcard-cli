@@ -96,8 +96,8 @@ Once generated, inspect `./proof.json` yourself, then open it in `<studio-url>` 
 - **Language percentages (`languages_pct`):** Mapped strictly from file extensions (using destination extensions for Git renames) weighted by changed lines (`added + deleted`). Converted to integer percentages summing to `100` via the largest-remainder method (tie-broken by descending raw count, then ascending language name). Languages rounding to `0%` are omitted while keeping the sum at `100`. If no recognized code lines exist, `{}` is emitted. Sorted descending by percentage, then ascending by language name.
 - **Branch scope (`HEAD` only):** `git log` walks only the currently checked-out branch (`HEAD`, without `--all`), so run it from your main/default branch.
 - **Zero-line commits:** Commits with zero counted lines (such as `--allow-empty` or binary/ignored-only commits) still count toward `total_commits` and fall into the `small` bucket (`<= 50`).
-- **Date range bounds:** `--since` and `--until` are validated strictly as `YYYY-MM-DD` and passed to Git as `T00:00:00` and `T23:59:59` bounds.
-- **Activity counts:** Counts unique `YYYY-MM-DD` commit dates per `YYYY-MM` month, sorted chronologically.
+- **Date basis & range bounds:** All commit filtering (`--since`/`--until`), active-day counts, monthly counts, and `date_range` use one consistent basis: the author's calendar date (`%ad` with `--date=short`, in the commit's recorded timezone). `--since` and `--until` are validated strictly as `YYYY-MM-DD` and applied in Python (inclusive) rather than via Git's committer-date filter.
+- **Activity counts:** Counts unique `YYYY-MM-DD` author dates per `YYYY-MM` month, sorted chronologically.
 
 ## Verify Before You Trust It
 
