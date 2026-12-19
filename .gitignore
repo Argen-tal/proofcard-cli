@@ -1,0 +1,14 @@
+# Uploaded attachments and local workspace artifacts
+public/
+.vite/
+src/
+
+# Local output and environment files
+proof.json
+.env
+.env.*
+
+# Python bytecode and OS metadata
+__pycache__/
+*.py[cod]
+.DS_Store
