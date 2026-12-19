@@ -112,6 +112,8 @@ def inspect_numstat_path(raw_path: str) -> tuple[bool, str]:
         path = updated
     if " => " in path:
         path = path.split(" => ")[-1].strip()
+    if path.startswith('"') and path.endswith('"') and len(path) >= 2:
+        path = path[1:-1]
     parts = [p for p in path.replace("\\", "/").split("/") if p and p != "."]
     if not parts:
         return True, ""
@@ -156,8 +158,8 @@ def extract_metadata(
     until: str | None,
 ) -> dict:
     cmd = [
-        "git", "-C", str(repo_root), "log",
-        "--no-merges", "--no-ext-diff", "--no-textconv",
+        "git", "-C", str(repo_root), "-c", "core.quotepath=false", "log",
+        "--no-merges", "--no-ext-diff", "--no-textconv", "--no-show-signature",
         "--date=short", "--numstat", f"--pretty=format:{HEADER_FORMAT}",
     ]
     if since:
@@ -166,7 +168,7 @@ def extract_metadata(
         cmd.append(f"--until={until}T23:59:59")
     try:
         proc = subprocess.Popen(
-            cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace",
         )
     except FileNotFoundError:
@@ -174,7 +176,7 @@ def extract_metadata(
     except OSError:
         fail("Unable to start git log process.")
 
-    assert proc.stdout is not None and proc.stderr is not None
+    assert proc.stdout is not None
     filter_by_author = bool(author_emails)
     total_commits = 0
     matched = False
@@ -222,7 +224,6 @@ def extract_metadata(
 
     if matched:
         bucket_commit(commit_lines, buckets)
-    proc.stderr.read()
     if proc.wait() != 0:
         fail("git log failed (the repository may have no commits yet).")
     if total_commits == 0:
