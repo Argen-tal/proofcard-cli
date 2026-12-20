@@ -8,6 +8,7 @@ messages, hashes, paths, emails, and repo identifiers, and emits only the
 from __future__ import annotations
 
 import argparse
+import calendar
 from collections import defaultdict
 import datetime
 import json
@@ -25,8 +26,8 @@ EXPECTED_TOP_KEYS = {
 }
 HEADER_MARKER = "\x1ePROOFCARD\x1f"
 # Leading/trailing NUL (%x00) isolates each commit header from -z numstat records.
-# %ad with --date=short uses the author's commit calendar date (YYYY-MM-DD) in its
-# recorded timezone as the single date basis for filtering and all aggregations.
+# %ad with --date=short emits only YYYY-MM-DD (no hours, minutes, or timezone offset),
+# avoiding work-hour exposure while keeping one date basis for filtering and aggregation.
 HEADER_FORMAT = "%x00%x1ePROOFCARD%x1f%ad%x1f%aE%x00"
 
 # Changed lines (added + deleted, non-binary, non-ignored) per commit bucket:
@@ -35,6 +36,7 @@ SMALL_MAX_LINES = 50
 MEDIUM_MAX_LINES = 250
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 LEAK_PATTERNS = (
     ("email-like value", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
     ("URL or SSH reference", re.compile(r"(?i)(?:https?://|ssh://|git@)")),
@@ -65,14 +67,32 @@ def fail(message: str) -> None:
     sys.exit(1)
 
 
-def parse_date_arg(value: str, flag: str) -> str:
+def parse_date_arg(value: str, flag: str, end_of_month: bool = False) -> str:
+    """Accept YYYY-MM-DD or coarse YYYY-MM bounds (expanded to start/end of month)."""
+    if MONTH_RE.match(value):
+        year, month = int(value[:4]), int(value[5:7])
+        if not 1 <= month <= 12:
+            fail(f"{flag} is not a valid calendar month.")
+        day = calendar.monthrange(year, month)[1] if end_of_month else 1
+        return f"{year:04d}-{month:02d}-{day:02d}"
     if not DATE_RE.match(value):
-        fail(f"{flag} must use YYYY-MM-DD format.")
+        fail(f"{flag} must use YYYY-MM-DD or YYYY-MM format.")
     try:
         datetime.date.fromisoformat(value)
     except ValueError:
         fail(f"{flag} is not a valid calendar date.")
     return value
+
+
+def normalize_include_dir(raw_dir: str) -> tuple[str, ...]:
+    """Normalize a repo-relative folder scope without echoing sensitive input."""
+    cleaned = raw_dir.replace("\\", "/").strip()
+    if not cleaned or cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+        fail("--include-dir must be a non-empty repository-relative path.")
+    parts = [p for p in cleaned.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        fail("--include-dir must stay within the repository root.")
+    return tuple(parts)
 
 
 def resolve_repo_root(repo_arg: str) -> Path:
@@ -88,16 +108,17 @@ def resolve_repo_root(repo_arg: str) -> Path:
     except FileNotFoundError:
         fail("git executable was not found on PATH.")
     except OSError:
-        fail("Unable to execute git for the specified --repo path.")
+        fail("Unable to execute git for a specified --repo path.")
     if result.returncode != 0 or not result.stdout.strip():
-        fail("--repo is not a valid Git repository.")
+        fail("A specified --repo path is not a valid Git repository.")
     return Path(result.stdout.strip()).resolve()
 
 
-def validate_out_path(out_arg: str, repo_root: Path) -> Path:
+def validate_out_path(out_arg: str, repo_roots: list[Path]) -> Path:
     out_resolved = Path(out_arg).expanduser().resolve()
-    if out_resolved == repo_root or repo_root in out_resolved.parents:
-        fail("--out must not point inside the target Git repository.")
+    for repo_root in repo_roots:
+        if out_resolved == repo_root or repo_root in out_resolved.parents:
+            fail("--out must not point inside a target Git repository.")
     if ".git" in out_resolved.parts:
         fail("--out must not point inside a .git directory.")
     return out_resolved
@@ -120,12 +141,18 @@ def iter_nul_records(stream: BinaryIO, chunk_size: int = 65536) -> Iterator[str]
                 yield part.decode("utf-8", errors="replace")
 
 
-def inspect_numstat_path(raw_path: str) -> tuple[bool, str]:
-    """Return (is_ignored, lowercase_ext) for one raw path, then discard it."""
+def inspect_numstat_path(
+    raw_path: str,
+    include_dirs: tuple[tuple[str, ...], ...] = (),
+) -> tuple[bool, str]:
+    """Return (should_skip, lowercase_ext) for one raw path, then discard it."""
     parts = [p for p in raw_path.replace("\\", "/").split("/") if p and p != "."]
     if not parts:
         return True, ""
-    dir_parts = {p.lower() for p in parts[:-1]}
+    raw_dirs = tuple(parts[:-1])
+    if include_dirs and not any(raw_dirs[:len(prefix)] == prefix for prefix in include_dirs):
+        return True, ""
+    dir_parts = {p.lower() for p in raw_dirs}
     filename = parts[-1].lower()
     if filename in IGNORED_FILENAMES or (dir_parts & IGNORED_DIRS):
         return True, ""
@@ -159,12 +186,16 @@ def bucket_commit(line_count: int, buckets: dict[str, int]) -> None:
         buckets["large"] += 1
 
 
-def extract_metadata(
+def extract_from_repo(
     repo_root: Path,
     author_emails: set[str],
     since: str | None,
     until: str | None,
-) -> dict:
+    include_dirs: tuple[tuple[str, ...], ...],
+    buckets: dict[str, int],
+    active_by_month: dict[str, set[str]],
+    lang_lines: dict[str, int],
+) -> int:
     # Filter by --since/--until in Python against %ad (not Git's committer-date filter)
     # so filtering, active days, monthly counts, and date_range share one date basis.
     cmd = [
@@ -183,76 +214,115 @@ def extract_metadata(
 
     assert proc.stdout is not None
     filter_by_author = bool(author_emails)
-    total_commits = 0
     matched = False
+    commit_date = ""
     commit_lines = 0
-    buckets = {"small": 0, "medium": 0, "large": 0}
-    active_by_month: dict[str, set[str]] = defaultdict(set)
-    lang_lines: dict[str, int] = defaultdict(int)
+    commit_in_scope = False
+    repo_commits = 0
+
+    def finalize_commit() -> None:
+        nonlocal repo_commits
+        if not matched or (include_dirs and not commit_in_scope):
+            return
+        repo_commits += 1
+        active_by_month[commit_date[:7]].add(commit_date)
+        bucket_commit(commit_lines, buckets)
 
     records = iter_nul_records(proc.stdout)
     for raw_record in records:
         head = raw_record.lstrip("\r\n")
+        raw_record = ""
         if not head:
             continue
         if head.startswith(HEADER_MARKER):
-            if matched:
-                bucket_commit(commit_lines, buckets)
+            finalize_commit()
             # parts: ["\x1ePROOFCARD", "%ad", "%aE"]
             parts = head.split("\x1f")
-            commit_date = parts[1].strip() if len(parts) > 1 else ""
+            head = ""
+            next_date = parts[1].strip() if len(parts) > 1 else ""
             commit_email = parts[2].strip().lower() if len(parts) > 2 else ""
+            parts.clear()
             matched = (not filter_by_author) or (commit_email in author_emails)
             commit_email = ""
             commit_lines = 0
-            if matched and DATE_RE.match(commit_date):
-                if (since and commit_date < since) or (until and commit_date > until):
+            commit_in_scope = False
+            commit_date = ""
+            if matched and DATE_RE.match(next_date):
+                if (since and next_date < since) or (until and next_date > until):
                     matched = False
                 else:
-                    total_commits += 1
-                    active_by_month[commit_date[:7]].add(commit_date)
+                    commit_date = next_date
             else:
                 matched = False
+            next_date = ""
             continue
 
         cols = head.split("\t", 2)
+        head = ""
         if len(cols) != 3:
+            cols.clear()
             continue
-        is_binary = cols[0] == "-" or cols[1] == "-"
-        if cols[2] == "":
+        added_s, deleted_s, path_field = cols
+        cols.clear()
+        is_binary = added_s == "-" or deleted_s == "-"
+        if path_field == "":
             # -z rename/copy record: <added>\t<deleted>\t\0<old_path>\0<new_path>\0
             old_path = next(records, None)
             new_path = next(records, None)
-            if old_path is None or new_path is None:
-                continue
             del old_path
+            if new_path is None:
+                continue
             target_path = new_path
         else:
-            target_path = cols[2]
+            target_path = path_field
+        path_field = ""
 
         if not matched or is_binary:
+            target_path = ""
             continue
         try:
-            changed = int(cols[0]) + int(cols[1])
+            changed = int(added_s) + int(deleted_s)
         except ValueError:
+            target_path = ""
             continue
-        is_ignored, ext = inspect_numstat_path(target_path)
+        should_skip, ext = inspect_numstat_path(target_path, include_dirs)
         target_path = ""
-        if is_ignored:
+        if should_skip:
             continue
+        commit_in_scope = True
         commit_lines += changed
         lang = EXT_TO_LANG.get(ext)
         if lang and changed > 0:
             lang_lines[lang] += changed
 
-    if matched:
-        bucket_commit(commit_lines, buckets)
+    finalize_commit()
     if proc.wait() != 0:
-        fail("git log failed (the repository may have no commits yet).")
+        fail("git log failed (a repository may have no commits yet).")
+    return repo_commits
+
+
+def extract_metadata(
+    repo_roots: list[Path],
+    author_emails: set[str],
+    since: str | None,
+    until: str | None,
+    include_dirs: tuple[tuple[str, ...], ...] = (),
+) -> dict:
+    total_commits = 0
+    buckets = {"small": 0, "medium": 0, "large": 0}
+    active_by_month: dict[str, set[str]] = defaultdict(set)
+    lang_lines: dict[str, int] = defaultdict(int)
+    for repo_root in repo_roots:
+        total_commits += extract_from_repo(
+            repo_root, author_emails, since, until, include_dirs,
+            buckets, active_by_month, lang_lines,
+        )
     if total_commits == 0:
         fail("No matching commits found; no JSON file was written.")
 
+    # Collapse per-day sets into YYYY-MM integer counts before leaving extraction.
     active_days = {m: len(active_by_month[m]) for m in sorted(active_by_month)}
+    active_by_month.clear()
     months = list(active_days.keys())
     return {
         "schema_version": SCHEMA_VERSION,
@@ -262,7 +332,7 @@ def extract_metadata(
         "active_days_by_month": active_days,
         "languages_pct": compute_languages_pct(lang_lines),
         "commit_size_buckets": buckets,
-        "user_authored_only": filter_by_author,
+        "user_authored_only": bool(author_emails),
     }
 
 
@@ -271,20 +341,29 @@ def _is_int(value: object) -> bool:
 
 
 def verify_and_serialize(data: dict) -> str:
+    allowed_langs = set(EXT_TO_LANG.values())
     dr, bk = data.get("date_range"), data.get("commit_size_buckets")
+    ad = data.get("active_days_by_month")
+    lp = data.get("languages_pct")
     valid = (
         set(data.keys()) == EXPECTED_TOP_KEYS
         and data["schema_version"] == SCHEMA_VERSION
         and isinstance(dr, dict) and set(dr.keys()) == {"from", "to"}
-        and isinstance(dr["from"], str) and isinstance(dr["to"], str)
-        and _is_int(data["total_commits"]) and _is_int(data["active_months"])
-        and isinstance(data["active_days_by_month"], dict)
-        and all(isinstance(k, str) and _is_int(v) for k, v in data["active_days_by_month"].items())
-        and isinstance(data["languages_pct"], dict)
-        and all(isinstance(k, str) and _is_int(v) for k, v in data["languages_pct"].items())
-        and (not data["languages_pct"] or sum(data["languages_pct"].values()) == 100)
+        and isinstance(dr["from"], str) and bool(MONTH_RE.match(dr["from"]))
+        and isinstance(dr["to"], str) and bool(MONTH_RE.match(dr["to"]))
+        and dr["from"] <= dr["to"]
+        and _is_int(data["total_commits"]) and data["total_commits"] > 0
+        and _is_int(data["active_months"]) and isinstance(ad, dict)
+        and data["active_months"] == len(ad)
+        and all(
+            isinstance(k, str) and bool(MONTH_RE.match(k)) and _is_int(v) and 1 <= v <= 31
+            for k, v in ad.items()
+        )
+        and isinstance(lp, dict)
+        and all(k in allowed_langs and _is_int(v) and 1 <= v <= 100 for k, v in lp.items())
+        and (not lp or sum(lp.values()) == 100)
         and isinstance(bk, dict) and set(bk.keys()) == {"small", "medium", "large"}
-        and all(_is_int(v) for v in bk.values())
+        and all(_is_int(v) and v >= 0 for v in bk.values())
         and sum(bk.values()) == data["total_commits"]
         and isinstance(data["user_authored_only"], bool)
     )
@@ -299,36 +378,46 @@ def verify_and_serialize(data: dict) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Extract aggregate, NDA-safe Schema v1.0 JSON metadata from a local Git repo."
+        description="Extract aggregate, NDA-safe Schema v1.0 JSON metadata from local Git repo(s)."
     )
-    parser.add_argument("--repo", required=True, help="Path to local Git repository.")
+    parser.add_argument(
+        "--repo", action="append", required=True,
+        help="Path to a local Git repository (repeatable). Identical resolved paths are deduplicated.",
+    )
+    parser.add_argument(
+        "--include-dir", action="append", default=[],
+        help="Optional repo-relative folder to include (repeatable). Excludes other folders.",
+    )
     parser.add_argument(
         "--author", action="append", default=[],
         help="Author email to match strictly in memory (repeatable). Never written to output.",
     )
-    parser.add_argument("--since", help="Optional start date (YYYY-MM-DD).")
-    parser.add_argument("--until", help="Optional end date (YYYY-MM-DD).")
+    parser.add_argument("--since", help="Optional start date (YYYY-MM-DD or YYYY-MM).")
+    parser.add_argument("--until", help="Optional end date (YYYY-MM-DD or YYYY-MM).")
     parser.add_argument("--out", help="Output JSON path (required unless --dry-run is set).")
     parser.add_argument("--dry-run", action="store_true", help="Print JSON to stdout; write no file.")
     args = parser.parse_args()
 
     if not args.dry_run and not args.out:
         fail("--out is required unless --dry-run is set.")
-    since = parse_date_arg(args.since, "--since") if args.since else None
-    until = parse_date_arg(args.until, "--until") if args.until else None
+    since = parse_date_arg(args.since, "--since", end_of_month=False) if args.since else None
+    until = parse_date_arg(args.until, "--until", end_of_month=True) if args.until else None
     if since and until and since > until:
         fail("--since cannot be later than --until.")
 
+    include_dirs = tuple(dict.fromkeys(normalize_include_dir(p) for p in args.include_dir))
     author_emails = {entry.strip().lower() for entry in args.author}
     if any(not email for email in author_emails):
         fail("--author values must not be empty.")
     if not author_emails:
         print("Warning: no --author filter specified; including all authors in history.", file=sys.stderr)
 
-    repo_root = resolve_repo_root(args.repo)
-    out_path = validate_out_path(args.out, repo_root) if (args.out and not args.dry_run) else None
-    data = extract_metadata(repo_root, author_emails, since, until)
+    # Deduplicate identical resolved repository paths without retaining them in output.
+    repo_roots = list(dict.fromkeys(resolve_repo_root(p) for p in args.repo))
+    out_path = validate_out_path(args.out, repo_roots) if (args.out and not args.dry_run) else None
+    data = extract_metadata(repo_roots, author_emails, since, until, include_dirs)
     author_emails.clear()
+    repo_roots.clear()
     serialized = verify_and_serialize(data)
 
     if args.dry_run or out_path is None:

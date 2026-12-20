@@ -65,12 +65,27 @@ python3 extract_proof.py \
   --author "you@personal-alias.com" \
   --out ./proof.json
 
-# Scope to a specific date range (YYYY-MM-DD)
+# Scope to a specific date range (YYYY-MM-DD or coarse YYYY-MM)
 python3 extract_proof.py \
   --repo /path/to/your/private-repo \
   --author "you@company.com" \
-  --since 2024-01-01 \
-  --until 2026-12-31 \
+  --since 2024-01 \
+  --until 2026-12 \
+  --out ./proof.json
+
+# Combine multiple local repositories (repeatable --repo; identical resolved paths deduplicated)
+python3 extract_proof.py \
+  --repo /path/to/repo-one \
+  --repo /path/to/repo-two \
+  --author "you@company.com" \
+  --out ./proof.json
+
+# Restrict extraction to selected repo-relative folders (repeatable --include-dir)
+python3 extract_proof.py \
+  --repo /path/to/your/monorepo \
+  --include-dir src \
+  --include-dir packages/api \
+  --author "you@company.com" \
   --out ./proof.json
 
 # Preview JSON in stdout without writing any file
@@ -80,9 +95,16 @@ python3 extract_proof.py \
   --dry-run
 ```
 
-If `--author` is omitted, a warning is written to stderr and `user_authored_only` is set to `false`. If zero commits match (or if `--since`/`--until` is invalid, or `--out` points inside the repository or `.git/`), the script exits with a non-zero status and writes no JSON file.
+If `--author` is omitted, a warning is written to stderr and `user_authored_only` is set to `false`. If zero commits match (or if `--since`/`--until` is invalid, `--include-dir` escapes the repo, or `--out` points inside any selected repository or `.git/`), the script exits with a non-zero status and writes no JSON file.
 
 Once generated, inspect `./proof.json` yourself, then open it in `<studio-url>` to render your proof card.
+
+## Selective Extraction Scopes
+
+- **`--repo` (required, repeatable):** Selects one or more local Git repositories. Identical resolved repository paths are deduplicated. Distinct repositories are aggregated into one Schema v1.0 summary without writing repository names, paths, or counts; commits duplicated across separate clones/forks are **not** deduplicated because commit SHAs are never stored.
+- **`--include-dir` (optional, repeatable):** Accepts repository-relative folder paths only (rejects absolute paths and `..` traversal). Matches directory prefixes in Python after Git extraction, using the **destination** path for renames. When set, only commits containing at least one non-binary, non-ignored file inside a selected folder count toward `total_commits`, `active_days_by_month`, `active_months`, `date_range`, and `commit_size_buckets`. Ignored files/directories remain excluded even inside a selected folder.
+- **`--since` / `--until` (optional):** Accepts exact `YYYY-MM-DD` dates or coarse `YYYY-MM` months (expanded inclusively to the first/last day of the month). Applied in Python against `%ad` (`--date=short`).
+- **`--author` (optional, repeatable):** Matches exact lowercased `%aE` emails strictly in memory. Omitting `--author` includes all authors on `HEAD` and sets `user_authored_only: false`.
 
 ## Heuristics & Metric Rules
 
@@ -95,13 +117,30 @@ Once generated, inspect `./proof.json` yourself, then open it in `<studio-url>` 
   - Always satisfies `small + medium + large == total_commits`.
 - **Language percentages (`languages_pct`):** Mapped strictly from file extensions (using destination extensions for Git renames) weighted by changed lines (`added + deleted`). Converted to integer percentages summing to `100` via the largest-remainder method (tie-broken by descending raw count, then ascending language name). Languages rounding to `0%` are omitted while keeping the sum at `100`. If no recognized code lines exist, `{}` is emitted. Sorted descending by percentage, then ascending by language name.
 - **Branch scope (`HEAD` only):** `git log` walks only the currently checked-out branch (`HEAD`, without `--all`), so run it from your main/default branch.
-- **Zero-line commits:** Commits with zero counted lines (such as `--allow-empty` or binary/ignored-only commits) still count toward `total_commits` and fall into the `small` bucket (`<= 50`).
-- **Date basis & range bounds:** All commit filtering (`--since`/`--until`), active-day counts, monthly counts, and `date_range` use one consistent basis: the author's calendar date (`%ad` with `--date=short`, in the commit's recorded timezone). `--since` and `--until` are validated strictly as `YYYY-MM-DD` and applied in Python (inclusive) rather than via Git's committer-date filter.
-- **Activity counts:** Counts unique `YYYY-MM-DD` author dates per `YYYY-MM` month, sorted chronologically.
+- **Zero-line commits:** When `--include-dir` is **not** set, commits with zero counted lines (such as `--allow-empty` or binary/ignored-only commits) still count toward `total_commits` and fall into the `small` bucket (`<= 50`).
+- **Date basis & reporting precision:** All commit filtering (`--since`/`--until`), active-day counts, monthly counts, and `date_range` use one consistent basis: the author's calendar date (`%ad` with `--date=short`, in the commit's recorded timezone). Only `YYYY-MM-DD` is requested from Git—no hours, minutes, seconds, or timezone offsets are read, so work-hour patterns are never exposed. Output reports coarse `YYYY-MM` ranges and monthly integer counts only (no daily or weekly breakdown fields exist in Schema v1.0).
+- **Activity counts:** Counts unique `YYYY-MM-DD` author dates per `YYYY-MM` month, sorted chronologically (deduplicated across repositories when `--repo` is repeated).
+
+## Privacy & Data Flow
+
+- **What the extractor reads locally:**
+  - `git rev-parse --show-toplevel` to confirm each `--repo` is a valid Git repository and guard `--out`.
+  - `git log` (`-z --numstat --date=short --no-merges --no-ext-diff --no-textconv --no-show-signature`) emitting only `%ad` (`YYYY-MM-DD`), `%aE` (author email), line counts, and changed file paths.
+- **What is discarded immediately in memory and excluded from output:** Source code, code diffs, commit messages, commit SHAs, branch names, file names/paths (used transiently for folder/ignore/extension checks only), author names/emails (matched transiently and cleared), repository names/local paths, remote URLs, client identifiers, and exact commit hours/timezones.
+- **What it writes:** Exactly the 8 allowlisted Schema v1.0 fields as UTF-8 JSON to `--out` (or stdout with `--dry-run`). Before serialization, the validator enforces exact keys, `YYYY-MM` month formats, integer/boolean types, known language names, and sum invariants, followed by a regex leak-guard check against email-like strings, URL/SSH references, and absolute local paths. No writes ever occur inside any target repository or `.git/` directory.
+- **Network communication:** None. Uses Python 3 standard-library modules only, with zero networking imports, accounts, telemetry, or background processes.
+- **Known limitations of metadata redaction:** Even stripped aggregate summaries (such as exact start/end months paired with a distinctive language mix or commit volume) can sometimes imply employer, client, or project context. Commit date strings are still held transiently in memory during extraction to count unique active days per month. Exact `%aE` matching does not cover aliases you do not pass explicitly.
+
+## Engineering Signal Boundaries
+
+Git activity metadata summarizes **history volume, span, and extension-based language mix only**—it does **not** measure code quality, architecture ownership, review effort, business impact, or engineering productivity. Schema v1.0 intentionally omits:
+
+- **Merge activity counts:** Local `git merge` commits are excluded (`--no-merges`) and cannot reliably distinguish code-reviewed pull requests from local branch merges, rebases, or squash-merges.
+- **Weekly/daily timelines or lifecycle scores:** Adding extra fields such as merge counts or tenure labels would require a future versioned schema change rather than breaking Schema v1.0.
 
 ## Verify Before You Trust It
 
-1. **Read `extract_proof.py`:** Confirm it imports only Python standard-library modules, sets `shell=False`, passes `--no-ext-diff` and `--no-textconv`, and contains no networking modules.
+1. **Read `extract_proof.py`:** Confirm it imports only Python standard-library modules, sets `shell=False`, passes `--no-ext-diff`, `--no-textconv`, and `--no-show-signature`, and contains no networking modules.
 2. **Test on a throwaway repo first:** Create a temporary local repository with a few dummy commits, run the script against it, and inspect the output JSON line by line.
 3. **Run offline:** Disconnect your network while running the script to verify it requires no external access.
 4. **Inspect the output:** Verify that no emails, paths, hashes, commit messages, or repository identifiers appear before sharing or loading the JSON into `<studio-url>`.
@@ -109,7 +148,7 @@ Once generated, inspect `./proof.json` yourself, then open it in `<studio-url>` 
 ## Repository Contents
 
 - `extract_proof.py` — Local metadata extractor (Python 3 stdlib only).
-- `README.md` — Schema contract, usage, heuristics, and verification instructions.
+- `README.md` — Schema contract, usage, heuristics, privacy notes, and verification instructions.
 - `LICENSE` — MIT License.
 
 Repository placeholder: `<your-username>/<extractor-repo>`
