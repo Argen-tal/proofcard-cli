@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """ProofCard local Git metadata extractor (Schema v1.0).
 
-Reads commit metadata in memory via read-only Git commands, discards code,
-messages, hashes, paths, emails, and repo identifiers, and emits only the
-8 allowlisted Schema v1.0 fields. Python 3 stdlib only; no network calls.
+Processes commit metadata transiently in memory via read-only Git commands,
+sets GIT_NO_LAZY_FETCH=1 on Git subprocesses, excludes code, messages, hashes,
+paths, emails, and repo identifiers from output, and emits only the 8 allowlisted
+Schema v1.0 fields. Python 3 standard library only; no Python networking calls.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import calendar
 from collections import defaultdict
 import datetime
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -67,12 +69,26 @@ def fail(message: str) -> None:
     sys.exit(1)
 
 
+def _is_valid_month(value: object) -> bool:
+    if not isinstance(value, str) or not MONTH_RE.match(value):
+        return False
+    year, month = int(value[:4]), int(value[5:7])
+    return 1 <= year <= 9999 and 1 <= month <= 12
+
+
+def git_env() -> dict[str, str]:
+    """Return a subprocess environment with Git partial-clone lazy fetch disabled."""
+    env = os.environ.copy()
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
+
+
 def parse_date_arg(value: str, flag: str, end_of_month: bool = False) -> str:
     """Accept YYYY-MM-DD or coarse YYYY-MM bounds (expanded to start/end of month)."""
     if MONTH_RE.match(value):
-        year, month = int(value[:4]), int(value[5:7])
-        if not 1 <= month <= 12:
+        if not _is_valid_month(value):
             fail(f"{flag} is not a valid calendar month.")
+        year, month = int(value[:4]), int(value[5:7])
         day = calendar.monthrange(year, month)[1] if end_of_month else 1
         return f"{year:04d}-{month:02d}-{day:02d}"
     if not DATE_RE.match(value):
@@ -103,7 +119,7 @@ def resolve_repo_root(repo_arg: str) -> Path:
         result = subprocess.run(
             ["git", "-C", str(repo_path), "rev-parse", "--show-toplevel"],
             shell=False, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", check=False,
+            encoding="utf-8", errors="replace", check=False, env=git_env(),
         )
     except FileNotFoundError:
         fail("git executable was not found on PATH.")
@@ -206,6 +222,7 @@ def extract_from_repo(
     try:
         proc = subprocess.Popen(
             cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=git_env(),
         )
     except FileNotFoundError:
         fail("git executable was not found on PATH.")
@@ -349,14 +366,16 @@ def verify_and_serialize(data: dict) -> str:
         set(data.keys()) == EXPECTED_TOP_KEYS
         and data["schema_version"] == SCHEMA_VERSION
         and isinstance(dr, dict) and set(dr.keys()) == {"from", "to"}
-        and isinstance(dr["from"], str) and bool(MONTH_RE.match(dr["from"]))
-        and isinstance(dr["to"], str) and bool(MONTH_RE.match(dr["to"]))
+        and _is_valid_month(dr["from"]) and _is_valid_month(dr["to"])
         and dr["from"] <= dr["to"]
         and _is_int(data["total_commits"]) and data["total_commits"] > 0
         and _is_int(data["active_months"]) and isinstance(ad, dict)
         and data["active_months"] == len(ad)
         and all(
-            isinstance(k, str) and bool(MONTH_RE.match(k)) and _is_int(v) and 1 <= v <= 31
+            _is_valid_month(k)
+            and dr["from"] <= k <= dr["to"]
+            and _is_int(v)
+            and 1 <= v <= calendar.monthrange(int(k[:4]), int(k[5:7]))[1]
             for k, v in ad.items()
         )
         and isinstance(lp, dict)

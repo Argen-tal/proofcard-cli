@@ -2,6 +2,8 @@
 public/
 .vite/
 src/
+package.json
+server.mjs
 
 # Local output and environment files
 proof.json

@@ -8,11 +8,11 @@ Designed for developers whose best work lives in private company or client repos
 
 ## Design Goals
 
-- **Local & offline:** Runs entirely on your machine with zero network calls.
+- **Local execution:** Python makes no network calls (stdlib only) and passes `GIT_NO_LAZY_FETCH=1` to Git subprocesses to prevent partial-clone lazy fetching (see limitations below).
 - **Zero dependencies:** Uses the Python 3 standard library only (no `pip install`).
 - **Auditable:** Short, single-file script kept readable so you can inspect every line in minutes.
-- **Read-only on Git:** Runs only `git rev-parse --show-toplevel` and `git log` with `--no-ext-diff` and `--no-textconv`. Refuses to write inside the target repository or any `.git/` directory.
-- **Strict allowlist output:** Emits only the 8 documented Schema v1.0 fields, verified by type checks and a leak-guard scan before output.
+- **Read-only on Git:** Runs only `git rev-parse --show-toplevel` and `git log` with `--no-ext-diff`, `--no-textconv`, `--no-show-signature`, and `GIT_NO_LAZY_FETCH=1`. Refuses to write inside any target repository or `.git/` directory.
+- **Strict allowlist output:** Emits only the 8 documented Schema v1.0 fields, verified by calendar/type/sum checks and a leak-guard scan before output.
 
 ## What Leaves vs. Never Leaves Your Repo
 
@@ -123,13 +123,16 @@ Once generated, inspect `./proof.json` yourself, then open it in `<studio-url>` 
 
 ## Privacy & Data Flow
 
-- **What the extractor reads locally:**
-  - `git rev-parse --show-toplevel` to confirm each `--repo` is a valid Git repository and guard `--out`.
-  - `git log` (`-z --numstat --date=short --no-merges --no-ext-diff --no-textconv --no-show-signature`) emitting only `%ad` (`YYYY-MM-DD`), `%aE` (author email), line counts, and changed file paths.
-- **What is discarded immediately in memory and excluded from output:** Source code, code diffs, commit messages, commit SHAs, branch names, file names/paths (used transiently for folder/ignore/extension checks only), author names/emails (matched transiently and cleared), repository names/local paths, remote URLs, client identifiers, and exact commit hours/timezones.
-- **What it writes:** Exactly the 8 allowlisted Schema v1.0 fields as UTF-8 JSON to `--out` (or stdout with `--dry-run`). Before serialization, the validator enforces exact keys, `YYYY-MM` month formats, integer/boolean types, known language names, and sum invariants, followed by a regex leak-guard check against email-like strings, URL/SSH references, and absolute local paths. No writes ever occur inside any target repository or `.git/` directory.
-- **Network communication:** None. Uses Python 3 standard-library modules only, with zero networking imports, accounts, telemetry, or background processes.
-- **Known limitations of metadata redaction:** Even stripped aggregate summaries (such as exact start/end months paired with a distinctive language mix or commit volume) can sometimes imply employer, client, or project context. Commit date strings are still held transiently in memory during extraction to count unique active days per month. Exact `%aE` matching does not cover aliases you do not pass explicitly.
+- **What the extractor reads and processes temporarily in memory:**
+  - `git rev-parse --show-toplevel` (with `GIT_NO_LAZY_FETCH=1`) to confirm each `--repo` is a valid Git repository and guard `--out`.
+  - `git log` (`-z --numstat --date=short --no-merges --no-ext-diff --no-textconv --no-show-signature`, with `GIT_NO_LAZY_FETCH=1`) emitting `%ad` (`YYYY-MM-DD`), `%aE` (author email), numeric line counts, and changed file paths.
+  - Author emails (`%aE`) and changed file paths are inspected transiently in Python memory to filter commits, check `--include-dir` / ignore rules, and map file extensions.
+  - Exact `YYYY-MM-DD` author dates are retained in a temporary in-memory aggregation structure (`active_by_month`) until extraction completes and they are collapsed into `YYYY-MM` integer counts.
+  - Dropping or clearing Python references (`.clear()`, reassigning variables) makes objects eligible for garbage collection only—it is **not** secure memory erasure (memory pages are not overwritten or zeroed).
+- **What is never written to output:** Source code, code diffs, commit messages, commit SHAs, branch names, file names/paths, author names/emails, repository names/local paths, remote URLs, client identifiers, exact `YYYY-MM-DD` dates, and exact commit hours/timezones.
+- **What it writes:** Exactly the 8 allowlisted Schema v1.0 fields as UTF-8 JSON to `--out` (or stdout with `--dry-run`). Before serialization, the validator enforces exact keys, valid `YYYY-MM` calendar months (rejecting year `0000` and invalid months `00`/`13+`), `date_range.from <= date_range.to`, every `active_days_by_month` key falling within `date_range.from`–`date_range.to`, valid day counts per month, integer/boolean types, known language names, and sum invariants, followed by a regex leak-guard check against email-like strings, URL/SSH references, and absolute local paths. No writes ever occur inside any target repository or `.git/` directory.
+- **Network behavior and limitations:** `extract_proof.py` imports no networking modules and makes no accounts, telemetry, or network calls of its own, and sets `GIT_NO_LAZY_FETCH=1` on both `git rev-parse` and `git log` to prevent Git from lazily fetching missing objects from partial clones. However, the script cannot guarantee universal OS-level network isolation: older Git versions without `GIT_NO_LAZY_FETCH` support, custom `git` wrappers on `PATH`, or environment-level Git behavior fall outside the script's control. Disconnect networking if you require strict isolation.
+- **Known limitations of metadata redaction:** Even stripped aggregate summaries (such as exact start/end months paired with a distinctive language mix or commit volume) can sometimes imply employer, client, or project context. Exact `%aE` matching does not cover aliases you do not pass explicitly.
 
 ## Engineering Signal Boundaries
 
@@ -140,9 +143,9 @@ Git activity metadata summarizes **history volume, span, and extension-based lan
 
 ## Verify Before You Trust It
 
-1. **Read `extract_proof.py`:** Confirm it imports only Python standard-library modules, sets `shell=False`, passes `--no-ext-diff`, `--no-textconv`, and `--no-show-signature`, and contains no networking modules.
+1. **Read `extract_proof.py`:** Confirm it imports only Python standard-library modules, sets `shell=False` and `GIT_NO_LAZY_FETCH=1`, passes `--no-ext-diff`, `--no-textconv`, and `--no-show-signature`, and contains no networking modules.
 2. **Test on a throwaway repo first:** Create a temporary local repository with a few dummy commits, run the script against it, and inspect the output JSON line by line.
-3. **Run offline:** Disconnect your network while running the script to verify it requires no external access.
+3. **Run offline:** Disconnect your network while running the script (especially on older Git versions or partial clones) to confirm it does not require external access.
 4. **Inspect the output:** Verify that no emails, paths, hashes, commit messages, or repository identifiers appear before sharing or loading the JSON into `<studio-url>`.
 
 ## Repository Contents
