@@ -27,7 +27,7 @@ Designed for developers whose best work lives in private company or client repos
 | `commit_size_buckets` (`small`, `medium`, `large` counts) | Remote URLs and hostnames |
 | `user_authored_only` (`true` / `false`) | Author names and author emails |
 
-Filtering by `--author` email happens strictly in memory using exact case-insensitive `%aE` matching. Author emails are never passed into Git's regex `--author` flag, never printed, and never written to JSON.
+Filtering by `--author` email happens strictly in memory using exact case-insensitive matching against both the raw author email (`%ae`) and the mailmap-resolved email (`%aE`). Author emails are never passed into Git's regex `--author` flag, never printed, and never written to JSON.
 
 ## Example Output (`schema_version: "1.0"`)
 
@@ -97,14 +97,14 @@ python3 extract_proof.py \
 
 If `--author` is omitted, a warning is written to stderr and `user_authored_only` is set to `false`. If zero commits match (or if `--since`/`--until` is invalid, `--include-dir` escapes the repo, or `--out` points inside any selected repository or `.git/`), the script exits with a non-zero status and writes no JSON file.
 
-Once generated, inspect `./proof.json` yourself, then open it in `<studio-url>` to render your proof card.
+Once generated, inspect `./proof.json` yourself, then open it locally in ProofCard Studio (`https://github.com/Argen-tal/proofcard-studio`) by following that repository's local browser setup and usage instructions. No hosted deployment is required.
 
 ## Selective Extraction Scopes
 
 - **`--repo` (required, repeatable):** Selects one or more local Git repositories. Identical resolved repository paths are deduplicated. Distinct repositories are aggregated into one Schema v1.0 summary without writing repository names, paths, or counts; commits duplicated across separate clones/forks are **not** deduplicated because commit SHAs are never stored.
 - **`--include-dir` (optional, repeatable):** Accepts repository-relative folder paths only (rejects absolute paths and `..` traversal). Matches directory prefixes in Python after Git extraction, using the **destination** path for renames. When set, only commits containing at least one non-binary, non-ignored file inside a selected folder count toward `total_commits`, `active_days_by_month`, `active_months`, `date_range`, and `commit_size_buckets`. Ignored files/directories remain excluded even inside a selected folder.
 - **`--since` / `--until` (optional):** Accepts exact `YYYY-MM-DD` dates or coarse `YYYY-MM` months (expanded inclusively to the first/last day of the month). Applied in Python against `%ad` (`--date=short`).
-- **`--author` (optional, repeatable):** Matches exact lowercased `%aE` emails strictly in memory. Omitting `--author` includes all authors on `HEAD` and sets `user_authored_only: false`.
+- **`--author` (optional, repeatable):** Matches exact lowercased raw (`%ae`) or mailmap-resolved (`%aE`) author emails strictly in memory, so `.mailmap` repositories match either alias. Omitting `--author` includes all authors on `HEAD` and sets `user_authored_only: false`.
 
 ## Heuristics & Metric Rules
 
@@ -125,14 +125,14 @@ Once generated, inspect `./proof.json` yourself, then open it in `<studio-url>` 
 
 - **What the extractor reads and processes temporarily in memory:**
   - `git rev-parse --show-toplevel` (with `GIT_NO_LAZY_FETCH=1`) to confirm each `--repo` is a valid Git repository and guard `--out`.
-  - `git log` (`-z --numstat --date=short --no-merges --no-ext-diff --no-textconv --no-show-signature`, with `GIT_NO_LAZY_FETCH=1`) emitting `%ad` (`YYYY-MM-DD`), `%aE` (author email), numeric line counts, and changed file paths.
-  - Author emails (`%aE`) and changed file paths are inspected transiently in Python memory to filter commits, check `--include-dir` / ignore rules, and map file extensions.
+  - `git log` (`-z --numstat --date=short --no-merges --no-ext-diff --no-textconv --no-show-signature`, with `GIT_NO_LAZY_FETCH=1`) emitting `%ad` (`YYYY-MM-DD`), raw `%ae` and mailmap-resolved `%aE` author emails, numeric line counts, and changed file paths.
+  - Author emails (`%ae`, `%aE`) and changed file paths are inspected transiently in Python memory to filter commits, check `--include-dir` / ignore rules, and map file extensions. If `git log` fails, a bounded snippet of stderr is classified in memory into a generic, leak-safe error message without echoing raw stderr content.
   - Exact `YYYY-MM-DD` author dates are retained in a temporary in-memory aggregation structure (`active_by_month`) until extraction completes and they are collapsed into `YYYY-MM` integer counts.
   - Dropping or clearing Python references (`.clear()`, reassigning variables) makes objects eligible for garbage collection only—it is **not** secure memory erasure (memory pages are not overwritten or zeroed).
 - **What is never written to output:** Source code, code diffs, commit messages, commit SHAs, branch names, file names/paths, author names/emails, repository names/local paths, remote URLs, client identifiers, exact `YYYY-MM-DD` dates, and exact commit hours/timezones.
-- **What it writes:** Exactly the 8 allowlisted Schema v1.0 fields as UTF-8 JSON to `--out` (or stdout with `--dry-run`). Before serialization, the validator enforces exact keys, valid `YYYY-MM` calendar months (rejecting year `0000` and invalid months `00`/`13+`), `date_range.from <= date_range.to`, every `active_days_by_month` key falling within `date_range.from`–`date_range.to`, valid day counts per month, integer/boolean types, known language names, and sum invariants, followed by a regex leak-guard check against email-like strings, URL/SSH references, and absolute local paths. No writes ever occur inside any target repository or `.git/` directory.
+- **What it writes:** Exactly the 8 allowlisted Schema v1.0 fields as UTF-8 JSON to `--out` (creating missing parent directories safely after verifying the resolved path is outside every target repository and `.git/` directory) or to stdout with `--dry-run`. Before serialization, the validator enforces exact keys, valid `YYYY-MM` calendar months (rejecting year `0000` and invalid months `00`/`13+`), `date_range.from <= date_range.to`, every `active_days_by_month` key falling within `date_range.from`–`date_range.to`, valid day counts per month, integer/boolean types, known language names, and sum invariants, followed by a regex leak-guard check against email-like strings, URL/SSH references, and absolute local paths. No writes ever occur inside any target repository or `.git/` directory.
 - **Network behavior and limitations:** `extract_proof.py` imports no networking modules and makes no accounts, telemetry, or network calls of its own, and sets `GIT_NO_LAZY_FETCH=1` on both `git rev-parse` and `git log` to prevent Git from lazily fetching missing objects from partial clones. However, the script cannot guarantee universal OS-level network isolation: older Git versions without `GIT_NO_LAZY_FETCH` support, custom `git` wrappers on `PATH`, or environment-level Git behavior fall outside the script's control. Disconnect networking if you require strict isolation.
-- **Known limitations of metadata redaction:** Even stripped aggregate summaries (such as exact start/end months paired with a distinctive language mix or commit volume) can sometimes imply employer, client, or project context. Exact `%aE` matching does not cover aliases you do not pass explicitly.
+- **Known limitations of metadata redaction:** Even stripped aggregate summaries (such as exact start/end months paired with a distinctive language mix or commit volume) can sometimes imply employer, client, or project context. Exact `%ae`/`%aE` matching does not cover aliases you do not pass explicitly (or that are not mapped in `.mailmap`).
 
 ## Engineering Signal Boundaries
 
@@ -146,15 +146,24 @@ Git activity metadata summarizes **history volume, span, and extension-based lan
 1. **Read `extract_proof.py`:** Confirm it imports only Python standard-library modules, sets `shell=False` and `GIT_NO_LAZY_FETCH=1`, passes `--no-ext-diff`, `--no-textconv`, and `--no-show-signature`, and contains no networking modules.
 2. **Test on a throwaway repo first:** Create a temporary local repository with a few dummy commits, run the script against it, and inspect the output JSON line by line.
 3. **Run offline:** Disconnect your network while running the script (especially on older Git versions or partial clones) to confirm it does not require external access.
-4. **Inspect the output:** Verify that no emails, paths, hashes, commit messages, or repository identifiers appear before sharing or loading the JSON into `<studio-url>`.
+4. **Inspect the output:** Verify that no emails, paths, hashes, commit messages, or repository identifiers appear before sharing or loading the JSON locally in ProofCard Studio (`https://github.com/Argen-tal/proofcard-studio`).
+
+## Running Tests
+
+The repository includes a stdlib-only `unittest` suite using synthetic temporary Git repositories:
+
+```bash
+python3 -m unittest discover -s tests
+```
 
 ## Repository Contents
 
 - `extract_proof.py` — Local metadata extractor (Python 3 stdlib only).
+- `tests/test_extract_proof.py` — Automated `unittest` suite using synthetic temporary repos.
 - `README.md` — Schema contract, usage, heuristics, privacy notes, and verification instructions.
 - `LICENSE` — MIT License.
 
-Repository placeholder: `<your-username>/<extractor-repo>`
+Repository: `Argen-tal/proofcard-cli`
 
 ## NDA & Legal Note
 

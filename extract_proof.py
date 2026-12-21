@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 from typing import BinaryIO, Iterator
 
 SCHEMA_VERSION = "1.0"
@@ -30,7 +31,9 @@ HEADER_MARKER = "\x1ePROOFCARD\x1f"
 # Leading/trailing NUL (%x00) isolates each commit header from -z numstat records.
 # %ad with --date=short emits only YYYY-MM-DD (no hours, minutes, or timezone offset),
 # avoiding work-hour exposure while keeping one date basis for filtering and aggregation.
-HEADER_FORMAT = "%x00%x1ePROOFCARD%x1f%ad%x1f%aE%x00"
+# Both raw (%ae) and mailmap-resolved (%aE) author emails are checked in memory.
+HEADER_FORMAT = "%x00%x1ePROOFCARD%x1f%ad%x1f%ae%x1f%aE%x00"
+MAX_STDERR_BYTES = 4096
 
 # Changed lines (added + deleted, non-binary, non-ignored) per commit bucket:
 # small <= 50, medium 51..250, large > 250.
@@ -202,6 +205,36 @@ def bucket_commit(line_count: int, buckets: dict[str, int]) -> None:
         buckets["large"] += 1
 
 
+def _drain_stderr(stream: BinaryIO, buf: bytearray) -> None:
+    """Drain stderr without blocking Git while capping retained error bytes."""
+    while True:
+        chunk = stream.read(1024)
+        if not chunk:
+            break
+        if len(buf) < MAX_STDERR_BYTES:
+            buf.extend(chunk[: MAX_STDERR_BYTES - len(buf)])
+
+
+def classify_git_log_error(stderr_bytes: bytes) -> str:
+    """Map Git stderr to a concise, leak-safe error message."""
+    text = stderr_bytes.decode("utf-8", errors="replace").lower()
+    if "does not have any commits yet" in text:
+        return "git log failed: the repository has no commits yet."
+    if "dubious ownership" in text or "safe.directory" in text:
+        return "git log failed: dubious repository ownership (configure safe.directory in Git)."
+    if any(
+        tok in text
+        for tok in (
+            "bad object", "bad revision", "unknown revision",
+            "invalid object", "ambiguous argument", "corrupt", "not a valid object",
+        )
+    ):
+        return "git log failed: HEAD or a repository ref appears invalid or corrupt."
+    if "permission denied" in text:
+        return "git log failed: permission denied while reading the repository."
+    return "git log failed while reading repository history."
+
+
 def extract_from_repo(
     repo_root: Path,
     author_emails: set[str],
@@ -221,7 +254,7 @@ def extract_from_repo(
     ]
     try:
         proc = subprocess.Popen(
-            cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=git_env(),
         )
     except FileNotFoundError:
@@ -229,7 +262,12 @@ def extract_from_repo(
     except OSError:
         fail("Unable to start git log process.")
 
-    assert proc.stdout is not None
+    assert proc.stdout is not None and proc.stderr is not None
+    stderr_buf = bytearray()
+    stderr_thread = threading.Thread(
+        target=_drain_stderr, args=(proc.stderr, stderr_buf), daemon=True,
+    )
+    stderr_thread.start()
     filter_by_author = bool(author_emails)
     matched = False
     commit_date = ""
@@ -253,14 +291,20 @@ def extract_from_repo(
             continue
         if head.startswith(HEADER_MARKER):
             finalize_commit()
-            # parts: ["\x1ePROOFCARD", "%ad", "%aE"]
+            # parts: ["\x1ePROOFCARD", "%ad", "%ae", "%aE"]
             parts = head.split("\x1f")
             head = ""
             next_date = parts[1].strip() if len(parts) > 1 else ""
-            commit_email = parts[2].strip().lower() if len(parts) > 2 else ""
+            raw_email = parts[2].strip().lower() if len(parts) > 2 else ""
+            mapped_email = parts[3].strip().lower() if len(parts) > 3 else ""
             parts.clear()
-            matched = (not filter_by_author) or (commit_email in author_emails)
-            commit_email = ""
+            matched = (
+                not filter_by_author
+                or raw_email in author_emails
+                or mapped_email in author_emails
+            )
+            raw_email = ""
+            mapped_email = ""
             commit_lines = 0
             commit_in_scope = False
             commit_date = ""
@@ -313,8 +357,13 @@ def extract_from_repo(
             lang_lines[lang] += changed
 
     finalize_commit()
-    if proc.wait() != 0:
-        fail("git log failed (a repository may have no commits yet).")
+    returncode = proc.wait()
+    stderr_thread.join()
+    if returncode != 0:
+        message = classify_git_log_error(bytes(stderr_buf))
+        stderr_buf.clear()
+        fail(message)
+    stderr_buf.clear()
     return repo_commits
 
 
@@ -397,7 +446,7 @@ def verify_and_serialize(data: dict) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Extract aggregate, NDA-safe Schema v1.0 JSON metadata from local Git repo(s)."
+        description="Extract aggregate, metadata-only, NDA-conscious Schema v1.0 JSON from local Git repo(s)."
     )
     parser.add_argument(
         "--repo", action="append", required=True,
@@ -443,6 +492,7 @@ def main() -> None:
         sys.stdout.write(serialized)
         return
     try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(serialized, encoding="utf-8")
     except OSError:
         fail("Failed to write output JSON file.")
