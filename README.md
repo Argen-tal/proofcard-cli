@@ -148,9 +148,116 @@ Git activity metadata summarizes **history volume, span, and extension-based lan
 3. **Run offline:** Disconnect your network while running the script (especially on older Git versions or partial clones) to confirm it does not require external access.
 4. **Inspect the output:** Verify that no emails, paths, hashes, commit messages, or repository identifiers appear before sharing or loading the JSON locally in ProofCard Studio (`https://github.com/Argen-tal/proofcard-studio`).
 
+## Verification Architecture & Creator Release Integrity (`proofcard_cli.py`)
+
+`extract_proof.py` continues to run standalone with Schema v1.0 unchanged (exact 8 keys). For RFC 8785 canonicalization, signing, verification, metadata, organisational attestations, timestamps, and release integrity, use `proofcard_cli.py` (Python 3 standard library only; zero cloud/backend requirements).
+
+### Namespaces
+
+All OpenSSH `SSHSIG` signatures use explicit, separated namespaces:
+
+- `proofcard-card-v1` — Detached `card.json.sig` (Level 1)
+- `proofcard-meta-v1` — Detached `card.meta.json.sig` (Level 2)
+- `proofcard-attestation-v1` — DSSE v1 PAE organisational attestation (Level 3)
+- `proofcard-bundle-v1` — Reserved for future signed bundles
+- `proofcard-release-v1` — Creator Release Integrity `SHA256SUMS.sig`
+
+### Shared Verification Status Vocabulary
+
+- `UNSIGNED_V1` — No detached signature supplied
+- `INVALID_SIGNATURE` — Signature, payload hash, or digest failed verification
+- `CRYPTO_UNAVAILABLE` — Required local crypto tool (`ssh-keygen`, `openssl`, or `ots`) is unavailable
+- `SIGNED_SELF_UNTRUSTED_KEY` — Mathematically valid signature, but no trusted key/issuer matched
+- `SIGNED_SELF_MATCHED_KEY` — Valid signature verified against caller-supplied `allowed_signers` and principal
+- `REPRODUCED_MATCH` — Canonical card output reproduced identically from supplied local Git snapshot(s)
+- `ORG_ATTESTED_VALID` — Level 3 DSSE v1 attestation verified against local `org-trust.json`
+- `ORG_KEY_EXPIRED_HISTORICAL` — Issuer key is currently expired but covered the recorded issuance time
+- `ORG_KEY_REVOKED` — Issuer key was revoked on or before the issuance time
+- Additional indeterminate/failure statuses (never classified as verified): `REVOCATION_TIME_UNRESOLVED`, `MERGED_SUMMARY`, `REPRODUCTION_MISMATCH`, `INSUFFICIENT_EVIDENCE`, `INCOMPATIBLE_VERSION`, `INTEGRITY_MISMATCH`
+
+### Commands
+
+```bash
+# Check Python, OpenSSH, OpenSSL, and ots availability
+python3 proofcard_cli.py check-env
+
+# Canonicalize JSON per RFC 8785 (JCS) or print SHA-256 of canonical bytes
+python3 proofcard_cli.py canonicalize ./proof.json --sha256
+
+# Extract card.json + optional Level 2 card.meta.json (nda-redacted or reproducible)
+python3 proofcard_cli.py extract \
+  --repo /path/to/repo \
+  --author "you@company.com" \
+  --out ./proof.json \
+  --meta-out ./proof.meta.json \
+  --disclosure-mode reproducible
+
+# Level 1: Sign canonical card JSON (never modifies proof.json)
+python3 proofcard_cli.py sign ./proof.json --key ~/.ssh/id_ed25519 --hash-alg sha512
+
+# Level 1/2/3 verification (use only explicitly trusted local files)
+python3 proofcard_cli.py verify ./proof.json \
+  --sig ./proof.json.sig \
+  --allowed-signers ./allowed_signers \
+  --principal "you@company.com" \
+  --meta ./proof.meta.json \
+  --repo /path/to/repo \
+  --author "you@company.com" \
+  --attestation ./proof.attestation.json \
+  --trust-file ./org-trust.json
+
+# Level 3: Create or co-sign a DSSE v1 organisational attestation
+python3 proofcard_cli.py attest ./proof.json \
+  --issuer-domain example.org \
+  --issuer-key-id "SHA256:..." \
+  --claim-scope stats_matched_internal_repo \
+  --period-from 2026-01 --period-to 2026-06 \
+  --key /path/to/org_ed25519 \
+  --out ./proof.attestation.json
+
+# Optional offline timestamps (hashes canonical card JSON only; never uploads repo data)
+python3 proofcard_cli.py timestamp tsq ./proof.json --out ./proof.tsq
+python3 proofcard_cli.py timestamp verify-tsr ./proof.json --tsr ./proof.tsr --ca ./tsa-ca.pem
+python3 proofcard_cli.py timestamp inspect-ots ./proof.json --ots ./proof.ots
+
+# Creator Release Integrity (SHA256SUMS + SHA256SUMS.sig under proofcard-release-v1)
+python3 proofcard_cli.py release manifest --base-dir . --artifact extract_proof.py --artifact proofcard_jcs.py --artifact proofcard_verify_core.py --artifact proofcard_cli.py --out ./SHA256SUMS
+python3 proofcard_cli.py release sign ./SHA256SUMS --key /offline/creator_release_ed25519
+python3 proofcard_cli.py release verify ./SHA256SUMS --sig ./SHA256SUMS.sig --artifacts-dir . --allowed-signers ./creator_allowed_signers --principal "creator@proofcard"
+```
+
+### Key Management, Requirements & Limitations
+
+- **OpenSSH requirements:** Ed25519 signing/verification delegates to `ssh-keygen -Y` via `shell=False`, explicit timeouts, and `0o700`/`0o600` temp files (avoiding stdin passphrase quirks across versions). OpenSSH >= 8.0 is required for `-Y sign`/`-Y verify`, >= 8.2 for `-O hash-algorithm=sha256|sha512`, and >= 8.8 for `-O verify-time=`. Only `ssh-ed25519` keys are accepted; weak/unsupported algorithms (RSA, DSA, ECDSA) are rejected. If `ssh-keygen` is unavailable, verification reports `CRYPTO_UNAVAILABLE`.
+- **Python compatibility:** Python 3.7+ standard library only (`from __future__ import annotations`). RFC 8785 canonicalization implements strict JSON parsing, duplicate-key/NaN/Infinity/BOM/lone-surrogate rejection, UTF-16 code-unit property ordering, and ECMAScript number formatting.
+- **No truth guarantees:** A valid signature proves mathematical control of the signing key over canonical bytes; a reproduced match proves correspondence with the supplied local Git history; a timestamp proves a hash existed by a particular time. None proves the underlying claims are true or when work occurred.
+- **Organisational trust:** A domain name, email address, or personal Git key never proves organisational authority. Level 3 verification requires an explicit match in the caller's local `org-trust.json` (`trust_schema_version: "1.0"`). Revoked keys without a resolvable revocation timestamp—or without independent pre-revocation timestamp proof—report `REVOCATION_TIME_UNRESOLVED`.
+- **Creator Release Integrity:** Keep the dedicated Ed25519 Creator Release Key offline and separate from personal Git signing and organisational attestation keys. Never commit private keys. A release is **not** authenticated merely because a public key is bundled with it—verify `SHA256SUMS.sig` against an independently trusted creator public key fingerprint. Checksum mismatches report `INTEGRITY_MISMATCH` without deleting or disabling any files.
+
+### Local Organisational Trust File Format (`org-trust.json`)
+
+```json
+{
+  "trust_schema_version": "1.0",
+  "issuers": [
+    {
+      "issuer_domain": "example.org",
+      "principal": "attest@example.org",
+      "key_id": "SHA256:...",
+      "public_key": "ssh-ed25519 AAAA... attest@example.org",
+      "valid_from": "2026-01-01T00:00:00Z",
+      "valid_until": "2027-01-01T00:00:00Z",
+      "revoked": false,
+      "revoked_at": null,
+      "allowed_scopes": ["stats_matched_internal_repo", "authorship_confirmed", "stats_and_authorship_confirmed"]
+    }
+  ]
+}
+```
+
 ## Running Tests
 
-The repository includes a stdlib-only `unittest` suite using synthetic temporary Git repositories:
+The repository includes a stdlib-only `unittest` suite covering extraction, RFC 8785 canonicalization (with cross-language fixtures), verification levels, timestamps, and release integrity:
 
 ```bash
 python3 -m unittest discover -s tests
@@ -158,9 +265,15 @@ python3 -m unittest discover -s tests
 
 ## Repository Contents
 
-- `extract_proof.py` — Local metadata extractor (Python 3 stdlib only).
-- `tests/test_extract_proof.py` — Automated `unittest` suite using synthetic temporary repos.
-- `README.md` — Schema contract, usage, heuristics, privacy notes, and verification instructions.
+- `extract_proof.py` — Standalone Schema v1.0 metadata extractor (Python 3 stdlib only).
+- `proofcard_jcs.py` — Shared RFC 8785 JSON Canonicalization Scheme (JCS) module.
+- `proofcard_verify_core.py` — Verification architecture & release integrity core (Levels 1–3, timestamps, releases).
+- `proofcard_cli.py` — Unified CLI entrypoint (`extract`, `canonicalize`, `sign`, `verify`, `attest`, `timestamp`, `release`, `check-env`).
+- `tests/test_extract_proof.py` — Extractor `unittest` suite using synthetic temporary repos.
+- `tests/test_canonicalization.py` — RFC 8785 Appendix B & Node.js cross-language parity tests.
+- `tests/test_verification.py` — Level 1/2/3, timestamp, and release integrity tests.
+- `tests/fixtures/rfc8785_vectors.json` — Shared RFC 8785 canonicalization test vectors.
+- `README.md` — Schema contract, usage, verification architecture, privacy notes, and limitations.
 - `LICENSE` — Proprietary licence notice (All Rights Reserved).
 
 Repository: `Argen-tal/proofcard-cli`

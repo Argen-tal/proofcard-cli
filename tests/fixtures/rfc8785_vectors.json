@@ -1,0 +1,30 @@
+{
+  "appendix_b_numbers": {
+    "input": {
+      "numbers": [333333333.33333329, 1e30, 4.5, 0.002, 1e-27]
+    },
+    "expected": "{\"numbers\":[333333333.3333333,1e+30,4.5,0.002,1e-27]}"
+  },
+  "appendix_b_structures": {
+    "input_raw": "{\n  \"numbers\": [333333333.33333329, 1E30, 4.50, 2e-3, 0.000000000000000000000000001],\n  \"string\": \"\\u20ac$\\u000F\\u000aA'\\u0042\\u0022\\u005c\\\\\\\"\\/\",\n  \"literals\": [null, true, false]\n}",
+    "expected": "{\"literals\":[null,true,false],\"numbers\":[333333333.3333333,1e+30,4.5,0.002,1e-27],\"string\":\"€$\\u000f\\nA'B\\\"\\\\\\\\\\\"/\"}"
+  },
+  "utf16_sorting": {
+    "input_raw": "{\"\\ufb33\":1,\"\\ud83d\\ude00\":2,\"\\u20ac\":3,\"\\u00f6\":4,\"\\u0080\":5,\"1\":6,\"\\r\":7,\"\\ue000\":8}",
+    "expected": "{\"\\r\":7,\"1\":6,\"\u0080\":5,\"ö\":4,\"€\":3,\"😀\":2,\"\ue000\":8,\"דּ\":1}"
+  },
+  "number_edges": [
+    { "raw": "-0.0", "expected": "0" },
+    { "raw": "0.0", "expected": "0" },
+    { "raw": "1e-6", "expected": "0.000001" },
+    { "raw": "1e-7", "expected": "1e-7" },
+    { "raw": "1e+20", "expected": "100000000000000000000" },
+    { "raw": "1e+21", "expected": "1e+21" },
+    { "raw": "12345678901234567890.0", "expected": "12345678901234567000" },
+    { "raw": "-4.500", "expected": "-4.5" }
+  ],
+  "schema_v1_card": {
+    "input_raw": "{\n  \"user_authored_only\": true,\n  \"total_commits\": 12,\n  \"schema_version\": \"1.0\",\n  \"languages_pct\": { \"Python\": 60, \"TypeScript\": 40 },\n  \"date_range\": { \"to\": \"2026-06\", \"from\": \"2026-01\" },\n  \"commit_size_buckets\": { \"small\": 8, \"large\": 1, \"medium\": 3 },\n  \"active_months\": 2,\n  \"active_days_by_month\": { \"2026-06\": 4, \"2026-01\": 5 }\n}",
+    "expected": "{\"active_days_by_month\":{\"2026-01\":5,\"2026-06\":4},\"active_months\":2,\"commit_size_buckets\":{\"large\":1,\"medium\":3,\"small\":8},\"date_range\":{\"from\":\"2026-01\",\"to\":\"2026-06\"},\"languages_pct\":{\"Python\":60,\"TypeScript\":40},\"schema_version\":\"1.0\",\"total_commits\":12,\"user_authored_only\":true}"
+  }
+}
