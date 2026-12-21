@@ -592,6 +592,138 @@ class VerificationArchitectureTests(unittest.TestCase):
             for secret in ("/data/data", "/home/alice", "secret_key", "secret@example.org", "test_key"):
                 self.assertNotIn(secret, msg)
 
+    def test_cli_verify_metadata_signature_failure_not_masked(self) -> None:
+        repo = self._init_git_repo("meta_verify_repo")
+        card_data = extract_proof.extract_metadata(
+            [repo.resolve()], {"dev@example.org"}, "2026-01-01", "2026-02-28", (),
+        )
+        card_path = self.root / "mv_card.json"
+        card_path.write_text(extract_proof.verify_and_serialize(card_data), encoding="utf-8")
+
+        signer_key = self.root / "signer_ed25519"
+        pub_line, kid = _make_stub_key(signer_key, "META_VERIFY_SECRET")
+        allowed = self.root / "allowed_mv"
+        allowed.write_text(f"dev@example.org {pub_line}\n", encoding="utf-8")
+
+        card_sig = self.root / "mv_card.json.sig"
+        pvc.sign_card_file(card_path, signer_key, out_sig_path=card_sig, ssh_keygen_bin=str(self.stub))
+
+        meta = pvc.build_extraction_metadata(
+            card_path,
+            repo_roots=[repo.resolve()],
+            disclosure_mode=pvc.DISCLOSURE_REPRODUCIBLE,
+            since="2026-01-01",
+            until="2026-02-28",
+            include_dirs=(),
+            author_emails={"dev@example.org"},
+        )
+        meta_path = self.root / "mv_card.meta.json"
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        meta_sig = self.root / "mv_card.meta.json.sig"
+        pvc.sign_metadata_file(meta_path, signer_key, out_sig_path=meta_sig, ssh_keygen_bin=str(self.stub))
+
+        def run_verify(*extra: str) -> tuple[int, dict]:
+            proc = subprocess.run(
+                [
+                    sys.executable, str(CLI), "verify", str(card_path),
+                    "--sig", str(card_sig),
+                    "--allowed-signers", str(allowed),
+                    "--principal", "dev@example.org",
+                    "--meta", str(meta_path),
+                    "--meta-sig", str(meta_sig),
+                    "--ssh-keygen", str(self.stub),
+                    *extra,
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            return proc.returncode, json.loads(proc.stdout)
+
+        # 1. Valid card signature + valid metadata signature -> SIGNED_SELF_MATCHED_KEY, exit 0.
+        rc_ok, out_ok = run_verify()
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(out_ok["card_signature"]["status"], pvc.STATUS_SIGNED_SELF_MATCHED_KEY)
+        self.assertEqual(out_ok["metadata_signature"]["status"], pvc.STATUS_SIGNED_SELF_MATCHED_KEY)
+        self.assertEqual(out_ok["overall_status"], pvc.STATUS_SIGNED_SELF_MATCHED_KEY)
+
+        # Tamper metadata without changing its anchors/card_sha256 so reproduction can still pass.
+        tampered_meta = dict(meta, generated_at="2099-01-01T00:00:00Z")
+        tampered_meta_path = self.root / "mv_card.tampered.meta.json"
+        tampered_meta_path.write_text(json.dumps(tampered_meta, indent=2) + "\n", encoding="utf-8")
+
+        def run_verify_tampered(*extra: str) -> tuple[int, dict]:
+            proc = subprocess.run(
+                [
+                    sys.executable, str(CLI), "verify", str(card_path),
+                    "--sig", str(card_sig),
+                    "--allowed-signers", str(allowed),
+                    "--principal", "dev@example.org",
+                    "--meta", str(tampered_meta_path),
+                    "--meta-sig", str(meta_sig),
+                    "--ssh-keygen", str(self.stub),
+                    *extra,
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            return proc.returncode, json.loads(proc.stdout)
+
+        # 2. Valid card signature + tampered metadata signature -> INVALID_SIGNATURE, exit 1.
+        rc_bad, out_bad = run_verify_tampered()
+        self.assertEqual(rc_bad, 1)
+        self.assertEqual(out_bad["card_signature"]["status"], pvc.STATUS_SIGNED_SELF_MATCHED_KEY)
+        self.assertTrue(out_bad["card_signature"]["signature_valid"])
+        self.assertEqual(out_bad["metadata_signature"]["status"], pvc.STATUS_INVALID_SIGNATURE)
+        self.assertFalse(out_bad["metadata_signature"]["signature_valid"])
+        self.assertFalse(out_bad["metadata_signature"]["signer_trusted"])
+        self.assertEqual(out_bad["overall_status"], pvc.STATUS_INVALID_SIGNATURE)
+
+        # 3. Invalid metadata signature + successful reproduction -> must NOT be masked.
+        rc_rep, out_rep = run_verify_tampered("--repo", str(repo), "--author", "dev@example.org")
+        self.assertEqual(rc_rep, 1)
+        self.assertEqual(out_rep["card_signature"]["status"], pvc.STATUS_SIGNED_SELF_MATCHED_KEY)
+        self.assertEqual(out_rep["reproduction"]["status"], pvc.STATUS_REPRODUCED_MATCH)
+        self.assertEqual(out_rep["metadata_signature"]["status"], pvc.STATUS_INVALID_SIGNATURE)
+        self.assertEqual(out_rep["overall_status"], pvc.STATUS_INVALID_SIGNATURE)
+
+        # 4. Invalid metadata signature + valid attestation -> must NOT be masked.
+        _, _, digest = pvc.load_and_canonicalize_card(card_path)
+        att_payload = pvc.build_attestation_payload(
+            card_sha256=digest,
+            issuer_domain="acme.example",
+            issuer_key_id=kid,
+            claim_scope=pvc.CLAIM_STATS_MATCHED,
+            period_from="2026-01",
+            period_to="2026-02",
+            issued_at="2026-03-01T12:00:00Z",
+        )
+        env = pvc.create_dsse_attestation(att_payload, key_path=signer_key, key_id=kid, ssh_keygen_bin=str(self.stub))
+        att_path = self.root / "mv_att.json"
+        att_path.write_text(json.dumps(env), encoding="utf-8")
+        trust_path = self.root / "mv_trust.json"
+        trust_path.write_text(json.dumps({
+            "trust_schema_version": "1.0",
+            "issuers": [{
+                "issuer_domain": "acme.example",
+                "principal": "attest@acme.example",
+                "key_id": kid,
+                "public_key": pub_line,
+                "valid_from": "2026-01-01T00:00:00Z",
+                "valid_until": "2027-01-01T00:00:00Z",
+                "revoked": False,
+                "revoked_at": None,
+                "allowed_scopes": [pvc.CLAIM_STATS_MATCHED],
+            }],
+        }), encoding="utf-8")
+        rc_att, out_att = run_verify_tampered(
+            "--attestation", str(att_path),
+            "--trust-file", str(trust_path),
+            "--verify-time", "20260601000000",
+        )
+        self.assertEqual(rc_att, 1)
+        self.assertEqual(out_att["card_signature"]["status"], pvc.STATUS_SIGNED_SELF_MATCHED_KEY)
+        self.assertEqual(out_att["attestation"]["status"], pvc.STATUS_ORG_ATTESTED_VALID)
+        self.assertEqual(out_att["metadata_signature"]["status"], pvc.STATUS_INVALID_SIGNATURE)
+        self.assertEqual(out_att["overall_status"], pvc.STATUS_INVALID_SIGNATURE)
+
 
 if __name__ == "__main__":
     unittest.main()

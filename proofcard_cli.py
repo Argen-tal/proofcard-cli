@@ -221,18 +221,22 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         if timestamps:
             report["timestamps"] = timestamps
 
+        failure_statuses = {
+            pvc.STATUS_INVALID_SIGNATURE,
+            pvc.STATUS_ORG_KEY_REVOKED,
+            pvc.STATUS_REPRODUCTION_MISMATCH,
+            pvc.STATUS_INCOMPATIBLE_VERSION,
+            pvc.STATUS_INTEGRITY_MISMATCH,
+        }
+        meta_sig_result = report.get("metadata_signature")
+        if meta_sig_result and meta_sig_result["status"] in failure_statuses:
+            overall_status = meta_sig_result["status"]
+
         report["overall_status"] = overall_status
     except pvc.ProofCardError as exc:
         _die(str(exc))
 
     _emit_json(report)
-    failure_statuses = {
-        pvc.STATUS_INVALID_SIGNATURE,
-        pvc.STATUS_ORG_KEY_REVOKED,
-        pvc.STATUS_REPRODUCTION_MISMATCH,
-        pvc.STATUS_INCOMPATIBLE_VERSION,
-        pvc.STATUS_INTEGRITY_MISMATCH,
-    }
     return 1 if overall_status in failure_statuses else 0
 
 
