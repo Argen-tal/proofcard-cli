@@ -446,7 +446,7 @@ def verify_and_serialize(data: dict) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Extract aggregate, metadata-only, NDA-conscious Schema v1.0 JSON from local Git repo(s)."
+        description="Extract aggregate, metadata-only, privacy-conscious Schema v1.0 JSON from local Git repo(s)."
     )
     parser.add_argument(
         "--repo", action="append", required=True,

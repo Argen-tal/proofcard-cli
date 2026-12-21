@@ -161,7 +161,7 @@ python3 -m unittest discover -s tests
 - `extract_proof.py` — Local metadata extractor (Python 3 stdlib only).
 - `tests/test_extract_proof.py` — Automated `unittest` suite using synthetic temporary repos.
 - `README.md` — Schema contract, usage, heuristics, privacy notes, and verification instructions.
-- `LICENSE` — MIT License.
+- `LICENSE` — Proprietary licence notice (All Rights Reserved).
 
 Repository: `Argen-tal/proofcard-cli`
 
@@ -171,4 +171,4 @@ Even aggregate metadata (such as exact project dates paired with a niche languag
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+Proprietary — All Rights Reserved. Copyright (c) 2026 Akintola Aramide Ayomide. See [LICENSE](./LICENSE).

@@ -181,11 +181,18 @@ class ExtractProofTests(unittest.TestCase):
         self.assertEqual(res_day.returncode, 0, res_day.stderr)
         self.assertEqual(json.loads(res_day.stdout)["total_commits"], 1)
 
+        res_leap_day = self._run_cli("--repo", str(repo), "--since", "2024-02-29", "--until", "2024-02-29", "--dry-run")
+        self.assertEqual(res_leap_day.returncode, 0, res_leap_day.stderr)
+        self.assertEqual(json.loads(res_leap_day.stdout)["total_commits"], 1)
+
         # Invalid date cases
         self.assertNotEqual(self._run_cli("--repo", str(repo), "--since", "2024-04", "--until", "2024-03", "--dry-run").returncode, 0)
         self.assertNotEqual(self._run_cli("--repo", str(repo), "--since", "0000-01", "--dry-run").returncode, 0)
         self.assertNotEqual(self._run_cli("--repo", str(repo), "--until", "0000-12", "--dry-run").returncode, 0)
         self.assertNotEqual(self._run_cli("--repo", str(repo), "--since", "2025-02-29", "--dry-run").returncode, 0)
+        self.assertNotEqual(self._run_cli("--repo", str(repo), "--since", "2024-02-30", "--dry-run").returncode, 0)
+        self.assertNotEqual(self._run_cli("--repo", str(repo), "--since", "2024-13", "--dry-run").returncode, 0)
+        self.assertNotEqual(self._run_cli("--repo", str(repo), "--since", "2024-00", "--dry-run").returncode, 0)
 
     def test_multi_repo_dedup_and_overlapping_active_days(self) -> None:
         r1 = self._init_repo("repo_one")
@@ -340,6 +347,26 @@ class ExtractProofTests(unittest.TestCase):
         self.assertNotEqual(broken_res.returncode, 0)
         self.assertNotIn("no commits yet", broken_res.stderr.lower())
         self.assertIn("invalid or corrupt", broken_res.stderr.lower())
+        self.assertNotIn("broken_head_repo", broken_res.stderr)
+        self.assertNotIn(str(broken), broken_res.stderr)
+
+        # Direct classification checks verify raw paths/emails/messages are never echoed.
+        sys.path.insert(0, str(SCRIPT.parent))
+        try:
+            import extract_proof  # type: ignore[import-not-found]
+        finally:
+            sys.path.remove(str(SCRIPT.parent))
+
+        cases = [
+            (b"fatal: detected dubious ownership in repository at '/home/secret/client'", "dubious"),
+            (b"error: Permission denied reading /home/secret/repo/.git", "permission denied"),
+            (b"fatal: unexpected failure for secret@client.com at /Users/alice/private", "while reading repository history"),
+        ]
+        for raw_err, expected in cases:
+            msg = extract_proof.classify_git_log_error(raw_err)
+            self.assertIn(expected, msg.lower())
+            for sensitive in ("/home/secret", "/Users/alice", "client", "secret@client.com"):
+                self.assertNotIn(sensitive, msg)
 
 
 if __name__ == "__main__":
