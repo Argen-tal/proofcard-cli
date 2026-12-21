@@ -56,15 +56,18 @@ if "-l" in args and "-f" in args:
     sys.stdout.write(f"256 SHA256:{fp} test (ED25519)\n")
     sys.exit(0)
 
-# Sign: -Y sign -f <key> -n <namespace> [-O hash-algorithm=...] <payload_file>
+# Sign: -Y sign -f <key> -n <namespace> [-O hashalg=sha256|sha512] <payload_file>
 if len(args) >= 2 and args[0] == "-Y" and args[1] == "sign":
     key_path = Path(args[args.index("-f") + 1])
     namespace = args[args.index("-n") + 1]
     hash_alg = "sha512"
     if "-O" in args:
         opt = args[args.index("-O") + 1]
-        if opt.startswith("hash-algorithm="):
+        if opt in ("hashalg=sha512", "hashalg=sha256"):
             hash_alg = opt.split("=", 1)[1]
+        else:
+            sys.stderr.write(f'Invalid -O option "{opt}"\n')
+            sys.exit(1)
     payload_file = Path(args[-1])
     secret = key_path.read_text(encoding="utf-8").strip()
     if secret.startswith("ENCRYPTED"):
@@ -552,6 +555,42 @@ class VerificationArchitectureTests(unittest.TestCase):
             capture_output=True, text=True, check=True,
         )
         self.assertTrue(can_res.stdout.strip().startswith("sha256:"))
+
+    def test_openssh_hashalg_option_and_safe_diagnostics(self) -> None:
+        priv = self.root / "id_ed25519_alg"
+        pub_line, _ = _make_stub_key(priv, "ALG_TEST_SECRET")
+        allowed = self.root / "allowed_alg"
+        allowed.write_text(f"dev@example.org {pub_line}\n", encoding="utf-8")
+
+        for alg in ("sha512", "sha256"):
+            sig_out = self.root / f"card.{alg}.sig"
+            info = pvc.sign_card_file(
+                self.card_path, priv, out_sig_path=sig_out,
+                hash_alg=alg, ssh_keygen_bin=str(self.stub),
+            )
+            self.assertEqual(info["hash_algorithm"], alg)
+            sig_obj = json.loads(sig_out.read_text(encoding="utf-8").splitlines()[1])
+            self.assertEqual(sig_obj["hash_alg"], alg)
+            res = pvc.verify_card_signature(
+                self.card_path, sig_out,
+                allowed_signers=allowed, principal="dev@example.org",
+                ssh_keygen_bin=str(self.stub),
+            )
+            self.assertEqual(res["status"], pvc.STATUS_SIGNED_SELF_MATCHED_KEY)
+
+        # Safe diagnostics must explain failures without leaking paths, emails, or key bytes.
+        diag_cases = [
+            ('Invalid -O option "hash-algorithm=sha512"', "rejected an option", 1),
+            ("UNPROTECTED PRIVATE KEY FILE! Permissions 0644 for '/data/data/com.termux/files/home/test_key' are too open.", "chmod 600", 255),
+            ("Unsupported hash algorithm foo for secret@example.org", "hash algorithm", 1),
+            ("Load key \"/home/alice/secret_key\": error in libcrypto", "could not load", 255),
+            ("Unrecognized internal failure at /home/alice/id_ed25519", "exit code 42", 42),
+        ]
+        for raw_err, expected, rc in diag_cases:
+            msg = pvc._safe_ssh_error(raw_err, "OpenSSH signing failed.", returncode=rc)
+            self.assertIn(expected, msg.lower())
+            for secret in ("/data/data", "/home/alice", "secret_key", "secret@example.org", "test_key"):
+                self.assertNotIn(secret, msg)
 
 
 if __name__ == "__main__":

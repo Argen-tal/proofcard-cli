@@ -243,13 +243,34 @@ def find_ots(explicit_bin: str | None = None) -> str | None:
     return shutil.which("ots")
 
 
-def _safe_ssh_error(stderr_text: str, fallback: str) -> str:
-    """Classify OpenSSH stderr without leaking private key contents or paths."""
+def _safe_ssh_error(stderr_text: str, fallback: str, *, returncode: int | None = None) -> str:
+    """Classify OpenSSH stderr without leaking private key contents, paths, or emails."""
     low = stderr_text.lower()
+    if "unprotected private key" in low or ("permissions" in low and "too open" in low):
+        return "Private key file permissions are too open (run: chmod 600 <key>)."
     if "incorrect passphrase" in low or "bad passphrase" in low:
         return "Signing key is encrypted and requires a valid passphrase or loaded ssh-agent key."
     if "agent" in low and ("refused" in low or "not available" in low or "no identities" in low):
         return "ssh-agent is unavailable or has no matching signing identity loaded."
+    if any(
+        tok in low
+        for tok in (
+            "invalid -o option",
+            "unsupported option",
+            "unknown option",
+            "illegal option",
+            "bad option",
+        )
+    ):
+        return "OpenSSH rejected an option passed to ssh-keygen (check OpenSSH version and option syntax)."
+    if (
+        "invalid hash" in low
+        or "unknown hash" in low
+        or "hash algorithm" in low
+        or "hashalg" in low
+        or "hash-algorithm" in low
+    ):
+        return "OpenSSH rejected the requested hash algorithm (supported: sha512, sha256)."
     if "revoked" in low:
         return "Signing key is revoked."
     if "no principal matched" in low or "not valid for principal" in low:
@@ -260,6 +281,15 @@ def _safe_ssh_error(stderr_text: str, fallback: str) -> str:
         return "Signing key is outside its validity window."
     if "unsupported" in low or "unknown key type" in low or "invalid format" in low:
         return "Unsupported or invalid SSH key/signature format."
+    if "permission denied" in low:
+        return "Permission denied while accessing an SSH key or signature file."
+    if "no such file" in low:
+        return "Required SSH key, signature, or allowed_signers file was not found."
+    if "load key" in low:
+        return "OpenSSH could not load the specified SSH key (check permissions, format, or passphrase)."
+    if returncode is not None:
+        base = fallback[:-1] if fallback.endswith(".") else fallback
+        return f"{base} (ssh-keygen exit code {returncode})."
     return fallback
 
 
@@ -332,7 +362,7 @@ def _check_key_algorithm(key_path: Path, ssh_keygen_bin: str, timeout: float = D
     res = _run_subprocess([ssh_keygen_bin, "-l", "-E", "sha256", "-f", str(key_path)], timeout=timeout)
     if res.returncode != 0:
         err = res.stderr.decode("utf-8", errors="replace")
-        raise ProofCardError(_safe_ssh_error(err, "Unable to inspect SSH key algorithm."))
+        raise ProofCardError(_safe_ssh_error(err, "Unable to inspect SSH key algorithm.", returncode=res.returncode))
     out = res.stdout.decode("utf-8", errors="replace").strip()
     if not out:
         raise ProofCardError("Unable to determine SSH key algorithm.")
@@ -400,13 +430,13 @@ def sshsig_sign_bytes(
             "-Y", "sign",
             "-f", str(key_resolved),
             "-n", namespace,
-            "-O", f"hash-algorithm={hash_alg}",
+            "-O", f"hashalg={hash_alg}",
             str(payload_file),
         ]
         res = _run_subprocess(cmd, timeout=timeout)
         if res.returncode != 0:
             err = res.stderr.decode("utf-8", errors="replace")
-            raise ProofCardError(_safe_ssh_error(err, "OpenSSH signing failed."))
+            raise ProofCardError(_safe_ssh_error(err, "OpenSSH signing failed.", returncode=res.returncode))
 
         sig_file = Path(f"{payload_file}.sig")
         if not sig_file.is_file():
@@ -446,7 +476,7 @@ def sshsig_check_novalidate(
         if res.returncode == 0:
             return True, ""
         err = res.stderr.decode("utf-8", errors="replace")
-        return False, _safe_ssh_error(err, "Signature verification failed.")
+        return False, _safe_ssh_error(err, "Signature verification failed.", returncode=res.returncode)
 
 
 def sshsig_verify_trusted(
@@ -504,7 +534,7 @@ def sshsig_verify_trusted(
             return True, "Good signature verified against supplied allowed_signers.", False
         err = res.stderr.decode("utf-8", errors="replace")
         revoked = "revoked" in err.lower()
-        return False, _safe_ssh_error(err, "Signature verification failed."), revoked
+        return False, _safe_ssh_error(err, "Signature verification failed.", returncode=res.returncode), revoked
 
 
 # ---------------------------------------------------------------------------
